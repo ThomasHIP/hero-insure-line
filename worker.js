@@ -1,3 +1,4 @@
+import { sendIntakeReceipt } from "./intake-receipt.js";
 const CASE_PREFIX = "case:";
 const USER_PREFIX = "user:";
 const VOUCHER_PREFIX = "voucher:";
@@ -50,6 +51,7 @@ export default {
 
 
 const CUSTOMER_ORIGIN = "https://hero-insure.pages.dev";
+const EDITABLE_CASE_STATUSES = new Set(["OPEN", "DOCUMENTS_RECEIVING", "VOUCHER_RESERVED"]);
 const CUSTOMER_LIMIT = 5 * 1024 * 1024;
 async function customerTokenKey(token) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
@@ -58,11 +60,12 @@ async function customerTokenKey(token) {
 async function createCustomerLink(env, record) {
   const token = crypto.randomUUID() + crypto.randomUUID();
   await env.DOCUMENTS.put("_customer-sessions/" + await customerTokenKey(token) + ".json", JSON.stringify({ caseId: record.caseId, expiresAt: Date.now() + 86400000 }), { httpMetadata: { contentType: "application/json" } });
-  return CUSTOMER_ORIGIN + "/upload/#token=" + token;
+  return (env.CUSTOMER_WEB_ORIGIN || CUSTOMER_ORIGIN) + "/upload/#token=" + token;
 }
 function customerView(record) {
   return {
-    caseId: record.caseId, status: record.status,
+    caseId: record.caseId, status: record.status, editable: EDITABLE_CASE_STATUSES.has(record.status),
+    receipt: record.receipt ? { email: record.receipt.email, line: record.receipt.line } : null,
     contact: record.postalContact || null, noPreviousPolicy: Boolean(record.noPreviousPolicy),
     documents: record.documents.filter(d => d.storage === "R2").map(d => ({
       id: d.id, role: d.intakeRole || "ADDITIONAL", name: d.fileName, size: d.size,
@@ -88,7 +91,7 @@ function fileKind(bytes) {
 }
 async function handleCustomer(request, env, url) {
   try {
-    if (request.headers.get("origin") && request.headers.get("origin") !== CUSTOMER_ORIGIN) return json({ error: "ORIGIN_DENIED" },403);
+    if (request.headers.get("origin") && request.headers.get("origin") !== (env.CUSTOMER_WEB_ORIGIN || CUSTOMER_ORIGIN)) return json({ error: "ORIGIN_DENIED" },403);
     if (!env.DOCUMENTS || !env.CASES) return json({error:"STORAGE_UNAVAILABLE"},503);
     const action = url.pathname.slice("/customer/".length);
     if (action === "start" && request.method === "POST") {
@@ -113,7 +116,13 @@ async function handleCustomer(request, env, url) {
     if (!record) return json({error:"CASE_NOT_FOUND"},404);
     if (action === "session" && request.method === "GET") return json(customerView(record));
     if (request.method !== "POST") return json({error:"METHOD_NOT_ALLOWED"},405);
-    if (["COMPLETED","CANCELLED"].includes(record.status)) return json({error:"CASE_CLOSED"},409);
+    if (!EDITABLE_CASE_STATUSES.has(record.status)) {
+      if (action === "submit" && record.postalContact?.confirmedAt) {
+        await deliverReceipt(env, record);
+        return json(customerView(record));
+      }
+      return json({error:"CASE_CLOSED"},409);
+    }
     if (action === "upload") {
       if (Number(request.headers.get("content-length") || 0) > CUSTOMER_LIMIT + 100000) return json({error:"FILE_TOO_LARGE"},413);
       const form = await request.formData();
@@ -143,6 +152,8 @@ async function handleCustomer(request, env, url) {
     }
     const input = await request.json();
     if (action === "policy") {
+      if (input.noPreviousPolicy === true && record.documents.some(d => d.intakeRole === "POLICY" && d.storage === "R2"))
+        return json({error:"POLICY_ALREADY_UPLOADED"},409);
       record.noPreviousPolicy=input.noPreviousPolicy === true;
       record.updatedAt=nowIso(); await saveCase(env,record);
       return json(customerView(record));
@@ -151,7 +162,6 @@ async function handleCustomer(request, env, url) {
       const contact = validPostalContact(input.contact);
       if (!contact) return json({error:"INVALID_CONTACT"},400);
       record.postalContact={...contact,updatedAt:nowIso()};
-      record.noPreviousPolicy=input.noPreviousPolicy === true;
       record.status="DOCUMENTS_RECEIVING"; record.updatedAt=nowIso();
       await saveCase(env,record);
       return json(customerView(record));
@@ -166,7 +176,7 @@ async function handleCustomer(request, env, url) {
         if (!document.ocr || document.ocr.status === "FAILED") document.ocr=await extractDocument(env,document);
       } else {
         if (document.ocr?.status !== "EXTRACTED") return json({error:"OCR_REQUIRED"},409);
-        const fields={};
+        const fields={...document.ocr.fields,...document.customerReview?.fields};
         for (const [key,value] of Object.entries(input.fields || {})) {
           if (!OCR_FIELDS.includes(key) || typeof value !== "string" || value.length>300) return json({error:"INVALID_FIELDS"},400);
           fields[key]=value.trim();
@@ -181,15 +191,37 @@ async function handleCustomer(request, env, url) {
       const missing=missingIntake(record);
       if (missing.length) return json({error:"INCOMPLETE",missing},400);
       if (input.confirmed !== true) return json({error:"CONFIRMATION_REQUIRED"},400);
+      if (record.documents.some(d => d.ocr?.status === "EXTRACTED" && d.customerReview?.status !== "CUSTOMER_CONFIRMED"))
+        return json({error:"OCR_CONFIRMATION_REQUIRED"},409);
       record.postalContact.confirmedAt=nowIso(); record.status="READY_FOR_REVIEW"; record.updatedAt=nowIso();
       record.timeline.push(eventLog("WEB_CUSTOMER_INTAKE_CONFIRMED"));
       await saveCase(env,record);
+      await deliverReceipt(env,record);
       return json(customerView(record));
     }
     return json({error:"NOT_FOUND"},404);
   } catch (error) {
     console.error("Customer upload operation failed",{reason:safeError(error)});
     return json({error:"REQUEST_FAILED"},503);
+  }
+}
+
+async function receiptRetryKey(caseId) {
+  const hex = await customerTokenKey("receipt:" + caseId);
+  return hex.slice(0,8)+"-"+hex.slice(8,12)+"-4"+hex.slice(13,16)+"-a"+hex.slice(17,20)+"-"+hex.slice(20,32);
+}
+async function deliverReceipt(env, record) {
+  try {
+    const key = record.caseId + "/intake-receipt.json";
+    const prior = await env.DOCUMENTS.get(key);
+    const receipt = prior ? await prior.json() : { createdAt: nowIso(), email: "PENDING", line: record.lineUserId ? "PENDING" : "NOT_APPLICABLE", lineRetryKey: await receiptRetryKey(record.caseId) };
+    if (Date.now() - Date.parse(receipt.createdAt) >= 23 * 3600000) { record.receipt = receipt; return; }
+    await env.DOCUMENTS.put(key, JSON.stringify(receipt));
+    await sendIntakeReceipt(env, record, receipt, () => getLineToken(env), async () => env.DOCUMENTS.put(key, JSON.stringify(receipt)));
+    record.receipt = receipt;
+  } catch (error) {
+    console.warn("Intake receipt needs staff attention", { reason: safeError(error) });
+    record.receipt = { email: "PENDING", line: record.lineUserId ? "PENDING" : "NOT_APPLICABLE" };
   }
 }
 
@@ -327,7 +359,12 @@ async function processEvent(event, env) {
   const state = await getUserState(env, userId);
 
   if (event.message?.type === "image" || event.message?.type === "file") {
-    await handleDocumentMessage(event, env, userId, state);
+    if (env.ENABLE_LEGACY_LINE_INTAKE === "true") await handleDocumentMessage(event, env, userId, state);
+    else {
+      const record = await getOrCreateOpenCase(env, userId, "DOCUMENT_ASSISTED", "LINE_WEB_REDIRECT");
+      await setUserState(env, userId, { ...state, caseId: record.caseId });
+      await reply(event.replyToken, "กรุณาอย่าส่งเอกสารส่วนตัวในแชต\n" + await customerWebPrompt(env, record, "ส่งเอกสารผ่านเว็บไซต์"), env.LINE_CHANNEL_ACCESS_TOKEN);
+    }
     return;
   }
 
@@ -345,7 +382,14 @@ async function processEvent(event, env) {
     return;
   }
 
-  if (await handleIntakeText(event, env, userId, state, originalText)) return;
+  if (env.ENABLE_LEGACY_LINE_INTAKE === "true") {
+    if (await handleIntakeText(event, env, userId, state, originalText)) return;
+  } else if (/^(?:ส่งทะเบียนรถ|ส่งกรมธรรม์|ส่งบัตรหรือใบขับขี่|ไม่มีกรมธรรม์เดิม|ข้อมูลจัดส่ง|แก้ไข|ชื่อ[:：]|name[:：]|ยืนยัน|ส่งเอกสารครบแล้ว|ยินยอมอ่าน|อ่านเฉพาะ|consent ocr|read |edit|confirm|documents complete|done)/i.test(originalText)) {
+    const record = await getOrCreateOpenCase(env, userId, "DOCUMENT_ASSISTED", "LINE_WEB_REDIRECT");
+    await setUserState(env, userId, { ...state, caseId: record.caseId });
+    await reply(event.replyToken, await customerWebPrompt(env, record, "ส่งเอกสารผ่านเว็บไซต์"), env.LINE_CHANNEL_ACCESS_TOKEN);
+    return;
+  }
 
   if (text === "1") {
     const caseRecord = await getOrCreateOpenCase(env, userId, "PRB", "LINE_MENU_1");
@@ -414,7 +458,7 @@ async function processEvent(event, env) {
     return;
   }
 
-  if (["ยินยอมอ่านเอกสาร", "consent ocr", "read only latest doc.", "read only latest doc", "read latest document", "อ่านเฉพาะเอกสารล่าสุด"].includes(text)) {
+  if (env.ENABLE_LEGACY_LINE_INTAKE === "true" && ["ยินยอมอ่านเอกสาร", "consent ocr", "read only latest doc.", "read only latest doc", "read latest document", "อ่านเฉพาะเอกสารล่าสุด"].includes(text)) {
     const record = state?.caseId ? await loadCase(env, state.caseId) : null;
     if (!record) { await reply(event.replyToken, "กรุณาส่งเอกสารก่อน", env.LINE_CHANNEL_ACCESS_TOKEN); return; }
     const latestOnly = !["ยินยอมอ่านเอกสาร", "consent ocr"].includes(text);
@@ -440,12 +484,12 @@ async function processEvent(event, env) {
     return;
   }
 
-  if (["ยืนยันข้อมูล", "confirm details", "confirm"].includes(text) || /^(แก้ไข|edit)(?:\s|$)/i.test(originalText)) {
+  if (env.ENABLE_LEGACY_LINE_INTAKE === "true" && (["ยืนยันข้อมูล", "confirm details", "confirm"].includes(text) || /^(แก้ไข|edit)(?:\s|$)/i.test(originalText))) {
     await handleCustomerOcrReview(event, env, userId, state, originalText);
     return;
   }
 
-  if (["ส่งเอกสารครบแล้ว", "documents complete", "done"].includes(text)) {
+  if (env.ENABLE_LEGACY_LINE_INTAKE === "true" && ["ส่งเอกสารครบแล้ว", "documents complete", "done"].includes(text)) {
     if (!state?.caseId) {
       await reply(event.replyToken, "ยังไม่พบเคสเอกสาร กรุณาพิมพ์ 5 เพื่อเริ่มส่งเอกสาร", env.LINE_CHANNEL_ACCESS_TOKEN);
       return;
@@ -674,12 +718,20 @@ async function updateCaseFromAdmin(request, env, url) {
   const form = await request.formData();
   const key = url.searchParams.get("key") || String(form.get("key") || "");
   if (!env.ADMIN_DASHBOARD_KEY || key !== env.ADMIN_DASHBOARD_KEY) return json({ error: "Unauthorized" }, 401);
+  if (request.headers.get("origin") && request.headers.get("origin") !== url.origin) return json({error:"Origin denied"},403);
 
   const caseId = decodeURIComponent(url.pathname.split("/").pop());
   const caseRecord = await loadCase(env, caseId);
   if (!caseRecord) return json({ error: "Case not found" }, 404);
 
-  caseRecord.status = String(form.get("status") || caseRecord.status);
+  if (form.get("retryReceipt") === "yes") {
+    if (!caseRecord.postalContact?.confirmedAt) return json({error:"CASE_NOT_SUBMITTED"},409);
+    await deliverReceipt(env, caseRecord);
+    return Response.redirect(`${url.origin}/admin?key=${encodeURIComponent(key)}`,303);
+  }
+  const nextStatus = String(form.get("status") || caseRecord.status);
+  if (!["OPEN","DOCUMENTS_RECEIVING","READY_FOR_REVIEW","VOUCHER_RESERVED","QUOTATION_PENDING","PAYMENT_PENDING","PAID","COMPLETED","CANCELLED"].includes(nextStatus)) return json({error:"Invalid case status"},400);
+  caseRecord.status = nextStatus;
   caseRecord.assignedTo = String(form.get("assignedTo") || "");
   caseRecord.adminNote = String(form.get("adminNote") || "");
   caseRecord.updatedAt = nowIso();
@@ -710,6 +762,7 @@ function adminDashboard(cases, vouchers, key, origin) {
             <button>Update case</button>
           </form>
           ${documentReviewHtml(item, key, origin)}
+          ${item.postalContact?.confirmedAt ? '<p>Receipt email: ' + escapeHtml(item.receipt?.email || "PENDING") + ' · LINE: ' + escapeHtml(item.receipt?.line || "PENDING") + '</p><form method="post" action="' + origin + '/admin/case/' + encodeURIComponent(item.caseId) + '?key=' + encodeURIComponent(key) + '"><button name="retryReceipt" value="yes">Retry acknowledgement (within 23 hours)</button></form>' : ""}
           <p><strong>LINE User:</strong> ${escapeHtml(maskUserId(item.lineUserId))}</p>
           <p><strong>Created:</strong> ${escapeHtml(formatDate(item.createdAt))}</p>
         </details>
@@ -749,7 +802,7 @@ function mainMenu() {
     "2️⃣ ประกันภัยรถยนต์ภาคสมัครใจ",
     "3️⃣ แลกรับ Voucher / HERO Credits",
     "4️⃣ ตรวจสอบสถานะเคส",
-    "5️⃣ ส่งเอกสารผ่าน LINE / ติดต่อเจ้าหน้าที่",
+    "5️⃣ ส่งเอกสารผ่านเว็บไซต์ / ติดต่อเจ้าหน้าที่",
     "",
     "พิมพ์ตัวเลข 1–5 ได้ทันที"
   ].join("\n");
@@ -768,7 +821,7 @@ async function getOrCreateOpenCase(env, userId, product, source, persist = true)
   if (state?.caseId) {
     const existing = await loadCase(env, state.caseId);
     if (existing && !["COMPLETED", "CANCELLED"].includes(existing.status)) {
-      if (product !== "DOCUMENT_ASSISTED") existing.product = product;
+      if (product !== "DOCUMENT_ASSISTED" && EDITABLE_CASE_STATUSES.has(existing.status)) existing.product = product;
       existing.updatedAt = nowIso();
       if (persist) await saveCase(env, existing);
       return existing;
@@ -798,11 +851,15 @@ async function loadCase(env, caseId) {
   ensureKv(env);
   const stored = env.DOCUMENTS ? await env.DOCUMENTS.get(`case-index/${caseId}.json`) : null;
   const record = stored ? await stored.json() : await env.CASES.get(`${CASE_PREFIX}${caseId}`, "json");
-  return record ? hydrateDocuments(env, record) : null;
+  if (!record) return null;
+  const receipt = env.DOCUMENTS ? await env.DOCUMENTS.get(record.caseId + "/intake-receipt.json") : null;
+  if (receipt) record.receipt = await receipt.json();
+  return hydrateDocuments(env, record);
 }
 async function saveCase(env, caseRecord) {
   ensureKv(env);
-  const value = JSON.stringify(caseRecord);
+  const {receipt, ...snapshot} = caseRecord;
+  const value = JSON.stringify(snapshot);
   if (env.DOCUMENTS) {
     await env.DOCUMENTS.put(`case-index/${caseRecord.caseId}.json`, value, { httpMetadata: { contentType: "application/json" } });
     try { await env.CASES.put(`${CASE_PREFIX}${caseRecord.caseId}`, value); }
@@ -866,7 +923,7 @@ function eventLog(type, details = {}) { return { type, at: nowIso(), ...details 
 function nowIso() { return new Date().toISOString(); }
 function formatDate(value) { try { return new Intl.DateTimeFormat("th-TH", { dateStyle: "short", timeStyle: "short", timeZone: "Asia/Bangkok" }).format(new Date(value)); } catch { return value || ""; } }
 function maskUserId(value) { if (!value) return ""; return `${value.slice(0,6)}…${value.slice(-4)}`; }
-function extensionFromContentType(type) { if (type.includes("png")) return "png"; if (type.includes("jpeg") || type.includes("jpg")) return "jpg"; if (type.includes("pdf")) return "pdf"; return "bin"; }
+function extensionFromContentType(type) { if (type.includes("png")) return "png"; if (type.includes("jpeg") || type.includes("jpg")) return "jpg"; if (type.includes("pdf")) return "pdf"; if (type.includes("webp")) return "webp"; return "bin"; }
 function thaiStatus(status) { const map = { OPEN:"เปิดเคส", DOCUMENTS_RECEIVING:"กำลังรับเอกสาร", READY_FOR_REVIEW:"รอตรวจสอบ", VOUCHER_RESERVED:"สำรอง Voucher", QUOTATION_PENDING:"รอใบเสนอราคา", PAYMENT_PENDING:"รอชำระเงิน", PAID:"ชำระแล้ว", COMPLETED:"เสร็จสิ้น", CANCELLED:"ยกเลิก" }; return map[status] || status; }
 function statusClass(status) { if (["READY_FOR_REVIEW","PAYMENT_FAILED"].includes(status)) return "red"; if (["DOCUMENTS_RECEIVING","QUOTATION_PENDING","PAYMENT_PENDING","VOUCHER_RESERVED"].includes(status)) return "amber"; if (["PAID","COMPLETED"].includes(status)) return "green"; return "blue"; }
 function statusOptions(selected) { return ["OPEN","DOCUMENTS_RECEIVING","READY_FOR_REVIEW","VOUCHER_RESERVED","QUOTATION_PENDING","PAYMENT_PENDING","PAID","COMPLETED","CANCELLED"].map(s => `<option ${s===selected?"selected":""}>${s}</option>`).join(""); }
@@ -1115,8 +1172,8 @@ async function adminDocument(request, env, url) {
   const form = await request.formData();
   const status = String(form.get("reviewStatus") || "");
   if (!["VERIFIED", "REJECTED", "PENDING"].includes(status)) return json({ error: "Invalid review status" }, 400);
-  const fields = {};
-  for (const name of OCR_FIELDS) fields[name] = String(form.get(name) || "").trim().slice(0, 300);
+  const fields = {...document.ocr?.fields,...document.customerReview?.fields,...document.review?.fields};
+  for (const name of OCR_FIELDS) if(form.has(name)) fields[name] = String(form.get(name) || "").trim().slice(0, 300);
   const review = { status, fields, note: String(form.get("reviewNote") || "").slice(0, 2000), reviewedAt: nowIso() };
   await env.DOCUMENTS.put(`${document.r2Key}.review.json`, JSON.stringify(review), { httpMetadata: { contentType: "application/json" } });
   return Response.redirect(`${url.origin}/admin?key=${encodeURIComponent(url.searchParams.get("key") || request.headers.get("x-admin-key") || "")}`, 303);
@@ -1273,3 +1330,4 @@ async function readStorageTest(env) {
   try { let object = await env.DOCUMENTS?.get("_health/storage-check.json"); if (!object && env.DOCUMENTS) { await verifyR2Storage(env); object = await env.DOCUMENTS.get("_health/storage-check.json"); } return object ? await object.json() : null; }
   catch { return null; }
 }
+

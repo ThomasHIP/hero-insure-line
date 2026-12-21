@@ -2,13 +2,15 @@
   "name": "hero-insure-line",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "HERO Insure LINE Official Account webhook on Cloudflare Workers",
   "scripts": {
     "dev": "wrangler dev --config wrangler.jsonc",
     "deploy": "wrangler deploy --config wrangler.jsonc",
-    "test": "node --experimental-default-type=module tests/line-documents.test.mjs"
+    "test": "node tests/line-documents.test.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
   }
 }
+

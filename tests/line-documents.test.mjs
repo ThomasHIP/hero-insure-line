@@ -29,7 +29,7 @@ globalThis.fetch = async (url,options={}) => {
   if(String(url).includes('hero-insure-read-document')) {ocrCalls++;assert.equal(options.body.get('consent'),'yes');return Response.json({document_type:'registration_book',fields:{registration_number:'ทดสอบ 1234',owner_name:'<script>alert(1)</script>',citizen_id:'must not persist'},warnings:['ต้องตรวจสอบกับต้นฉบับ']});}
   throw Error('Unexpected external call');
 };
-const env={CASES:new KV(),DOCUMENTS:new R2(),LINE_CHANNEL_SECRET:'test-secret',LINE_CHANNEL_ACCESS_TOKEN:'test-token',ADMIN_DASHBOARD_KEY:'test-admin'};
+const env={CASES:new KV(),DOCUMENTS:new R2(),LINE_CHANNEL_SECRET:'test-secret',LINE_CHANNEL_ACCESS_TOKEN:'test-token',ADMIN_DASHBOARD_KEY:'test-admin',ENABLE_LEGACY_LINE_INTAKE:'true'};
 const tasks=[];const ctx={waitUntil(promise){tasks.push(promise)}};
 let sequence=0;
 async function event(message,user='user-1') {
@@ -213,8 +213,83 @@ assert.ok(finalWeb.contact.confirmedAt);
 assert.equal(finalWeb.documents[0].customerReview.fields.registration_number,'WEB 123');
 assert.equal(finalWeb.documents[0].ocr.fields.registration_number,'ทดสอบ 1234');
 assert.ok(!JSON.stringify(finalWeb).includes('r2Key'),'do not expose private storage keys');
-assert.equal((await webRequest('ocr',{documentId:'web-identity-001',consent:true},guest.token)).status,400);
+assert.equal((await webRequest('ocr',{documentId:'web-identity-001',consent:true},guest.token)).status,409);
 const lineLink = replies.findLast(r=>r.messages[0].text.includes('/upload/#token=')).messages[0].text.match(/#token=([a-f0-9-]+)/)[1];
 const linked=await (await webRequest('session',undefined,lineLink)).json();
 assert.equal(linked.caseId,intakeState.caseId,'LINE web link remains attached to existing case');
 console.log('PASS: private web sessions, linked LINE case, typed uploads, duplicate retry, file validation, consent, contact validation, cross-case isolation, OCR review and confirmed submission.');
+
+
+// New production-default web-only routing and all three original documents.
+delete env.ENABLE_LEGACY_LINE_INTAKE;
+env.RESEND_API_KEY='synthetic-resend-key';
+env.RESEND_FROM_EMAIL='HERO Insure <test@example.test>';
+const outbound=[];
+let resendFail=true;
+const upstreamFetch=globalThis.fetch;
+globalThis.fetch=async (url,options={})=>{
+  if(String(url)==='https://api.resend.com/emails'){
+    outbound.push({channel:'email',headers:options.headers,body:JSON.parse(options.body)});
+    return Response.json(resendFail?{error:'test failure'}:{id:'test-email-id'},{status:resendFail?503:200});
+  }
+  if(String(url).endsWith('/message/push')){
+    outbound.push({channel:'line',headers:options.headers,body:JSON.parse(options.body)});
+    return Response.json({});
+  }
+  return upstreamFetch(url,options);
+};
+const beforeDirect=downloads;
+await event({type:'image',id:'redirect-only'},'test-web-only');
+assert.equal(downloads,beforeDirect,'web-only does not download LINE attachments');
+const newToken=replies.at(-1).messages[0].text.match(/#token=([a-f0-9-]+)/)[1];
+const newSession=await (await webRequest('session',undefined,newToken)).json();
+assert.equal(newSession.documents.length,0);
+for(const [role,id] of [['REGISTRATION','new-reg-001'],['POLICY','new-pol-001'],['IDENTITY','new-id-001']]){
+  assert.equal((await webFile(role,id,newToken)).status,200);
+}
+assert.equal((await webRequest('policy',{noPreviousPolicy:true},newToken)).status,409);
+await webRequest('details',{contact:{name:'Synthetic',address:'Synthetic address',mobile:'0812345678',email:'test@example.test'},noPreviousPolicy:true},newToken);
+let triple=await (await webRequest('session',undefined,newToken)).json();
+assert.equal(triple.documents.length,3);
+assert.equal(triple.noPreviousPolicy,false);
+const ocrBefore=ocrCalls;
+assert.equal((await webRequest('ocr',{documentId:'web-new-id-001',consent:true},newToken)).status,400);
+assert.equal(ocrCalls,ocrBefore);
+for(const id of ['web-new-reg-001','web-new-pol-001']){
+  assert.equal((await webRequest('ocr',{documentId:id,consent:true},newToken)).status,200);
+}
+assert.equal((await webRequest('submit',{confirmed:true},newToken)).status,409,'extracted OCR needs customer confirmation');
+for(const id of ['web-new-reg-001','web-new-pol-001']){
+  assert.equal((await webRequest('review',{documentId:id,fields:{registration_number:'EDIT 1234'},confirmed:true},newToken)).status,200);
+}
+triple=await (await webRequest('submit',{confirmed:true},newToken)).json();
+assert.equal(triple.status,'READY_FOR_REVIEW');
+assert.deepEqual(triple.receipt,{email:'FAILED',line:'ACCEPTED'});
+assert.equal(outbound.length,2);
+assert.equal(outbound[0].body.to[0],'test@example.test');
+assert.match(outbound[0].body.html,/Logo_HERO_Insure_Bold.png/);
+assert.match(outbound[0].body.html,/098-929-1598/);
+assert.ok(!JSON.stringify(outbound).includes(newToken));
+assert.ok(!JSON.stringify(outbound).includes('Synthetic address'));
+assert.equal((await webFile('REGISTRATION','after-submit',newToken)).status,409);
+assert.equal((await webRequest('details',{contact:{}},newToken)).status,409);
+resendFail=false;
+const retried=await (await webRequest('submit',{confirmed:true},newToken)).json();
+assert.equal(retried.receipt.email,'ACCEPTED');
+assert.equal(outbound.length,3,'retry email only, LINE already accepted');
+assert.equal(outbound[0].headers['Idempotency-Key'],outbound[2].headers['Idempotency-Key']);
+await webRequest('submit',{confirmed:true},newToken);
+assert.equal(outbound.length,3,'duplicate submission sends nothing again');
+for(const doc of triple.documents){
+  const url='https://worker.test/admin/document/'+triple.caseId+'/'+doc.id;
+  assert.equal((await worker.fetch(new Request(url),env,ctx)).status,401);
+  const file=await worker.fetch(new Request(url,{headers:{'x-admin-key':'test-admin'}}),env,ctx);
+  assert.equal(file.status,200);assert.equal((await file.arrayBuffer()).byteLength,6);
+  const form=new FormData();form.set('reviewStatus','VERIFIED');
+  assert.equal((await worker.fetch(new Request(url+'/review',{method:'POST',headers:{'x-admin-key':'test-admin',origin:'https://worker.test'},body:form}),env,ctx)).status,303);
+}
+const staff=await (await worker.fetch(new Request('https://worker.test/admin?key=test-admin'),env,ctx)).text();
+assert.match(staff,/Receipt email: ACCEPTED/);
+assert.match(staff,/EDIT 1234/);
+assert.ok(!JSON.stringify(retried).includes('lineRetryKey'));
+console.log('PASS: default web-only LINE redirect; all three private documents; OCR consent and confirmation gate; locked submission; staff review; branded Resend and LINE acknowledgement; failure recovery; duplicate suppression.');
